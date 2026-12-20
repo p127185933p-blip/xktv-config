@@ -1,0 +1,6 @@
+*.pem
+!config/clients.pub.pem
+*private*
+*.key
+__pycache__/
+.venv/
