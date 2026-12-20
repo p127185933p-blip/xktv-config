@@ -1,0 +1,3 @@
+config/clients.json text eol=lf
+config/clients.json.sig text eol=lf
+config/clients.pub.pem text eol=lf
