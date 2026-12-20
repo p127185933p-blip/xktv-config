@@ -1,4 +1,3 @@
-pip install cryptography
 #!/usr/bin/env python3
 """XKTV clients.json 離線 Ed25519 金鑰產生、簽章與驗證工具。"""
 
