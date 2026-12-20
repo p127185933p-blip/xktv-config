@@ -1,0 +1,208 @@
+name: Validate & Verify clients.json
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "config/clients.json"
+      - "config/clients.json.sig"
+      - "config/clients.pub.pem"
+      - ".github/workflows/validate-clients.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "config/clients.json"
+      - "config/clients.json.sig"
+      - "config/clients.pub.pem"
+      - ".github/workflows/validate-clients.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cryptography
+        run: python -m pip install --upgrade pip cryptography
+
+      - name: Validate schema, security rules & monotonic configVersion
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          FORBIDDEN_KEYS = {"endpointUrl", "baseUrl", "apiUrl", "playerUrl", "url"}
+          CLIENT_NAME_RE = re.compile(r"^[A-Z0-9_]+$")
+          HEADER_ID_RE = re.compile(r"^\d+$")
+          SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+          def is_strict_int(v):
+              return isinstance(v, int) and not isinstance(v, bool)
+
+          def has_control_chars(s: str) -> bool:
+              return any(ord(c) < 32 or ord(c) == 127 for c in s)
+
+          path = Path("config/clients.json")
+          if not path.exists():
+              sys.exit("[FAIL] 找不到 config/clients.json")
+
+          raw = path.read_bytes()
+          if len(raw) > 65536:
+              sys.exit(f"[FAIL] 檔案過大：{len(raw)} bytes（上限 65536）")
+          if b"\r\n" in raw:
+              sys.exit("[FAIL] 偵測到 CRLF 換行，請保持 LF 以免破壞簽章")
+
+          data = json.loads(raw.decode("utf-8"))
+          if not isinstance(data, dict):
+              sys.exit("[FAIL] 頂層必須為 JSON Object")
+
+          bad_top = FORBIDDEN_KEYS.intersection(data.keys())
+          if bad_top:
+              sys.exit(f"[FAIL] 禁止覆寫 API URL 欄位：{sorted(bad_top)}")
+
+          if not is_strict_int(data.get("schemaVersion")) or data["schemaVersion"] != 1:
+              sys.exit("[FAIL] schemaVersion 必須為整數 1")
+
+          cfg_ver = data.get("configVersion")
+          if not is_strict_int(cfg_ver) or cfg_ver <= 0:
+              sys.exit("[FAIL] configVersion 必須為正整數")
+
+          min_app = data.get("minAppVersion")
+          if not isinstance(min_app, str) or not SEMVER_RE.match(min_app):
+              sys.exit("[FAIL] minAppVersion 必須符合 x.y.z 格式")
+
+          ttl = data.get("ttlSeconds")
+          if not is_strict_int(ttl) or not (1800 <= ttl <= 604800):
+              sys.exit("[FAIL] ttlSeconds 必須介於 1800 ~ 604800")
+
+          profiles = data.get("profiles")
+          if not isinstance(profiles, list):
+              sys.exit("[FAIL] profiles 必須為陣列")
+
+          seen_ids = set()
+          auto_enabled_count = 0
+          for idx, p in enumerate(profiles):
+              if not isinstance(p, dict):
+                  sys.exit(f"[FAIL] profiles[{idx}] 必須為物件")
+              bad_p = FORBIDDEN_KEYS.intersection(p.keys())
+              if bad_p:
+                  sys.exit(f"[FAIL] profiles[{idx}] 含禁用欄位：{sorted(bad_p)}")
+
+              pid = p.get("id")
+              if not isinstance(pid, str) or not pid or pid in seen_ids:
+                  sys.exit(f"[FAIL] profiles[{idx}].id 無效或重複：{pid}")
+              seen_ids.add(pid)
+
+              for bkey in ("enabled", "allowInAutoRotation", "requiresJs"):
+                  if not isinstance(p.get(bkey), bool):
+                      sys.exit(f"[FAIL] {pid}.{bkey} 必須為 bool")
+
+              if not is_strict_int(p.get("priority")):
+                  sys.exit(f"[FAIL] {pid}.priority 必須為整數")
+
+              cap = p.get("maxQualityCap")
+              if not is_strict_int(cap) or not (144 <= cap <= 720):
+                  sys.exit(f"[FAIL] {pid}.maxQualityCap 必須介於 144 ~ 720")
+
+              cname = p.get("clientName")
+              if not isinstance(cname, str) or not CLIENT_NAME_RE.match(cname):
+                  sys.exit(f"[FAIL] {pid}.clientName 格式錯誤：{cname}")
+
+              cver = p.get("clientVersion")
+              if not isinstance(cver, str) or not cver or has_control_chars(cver) or "__ALIGN_" in cver:
+                  sys.exit(f"[FAIL] {pid}.clientVersion 無效或含未替換佔位字串")
+
+              hid = p.get("clientNameHeaderId")
+              if not isinstance(hid, str) or not HEADER_ID_RE.match(hid):
+                  sys.exit(f"[FAIL] {pid}.clientNameHeaderId 必須為純數字字串（勿留佔位字串）")
+
+              ua = p.get("userAgent")
+              if not isinstance(ua, str) or not (1 <= len(ua) <= 512) or has_control_chars(ua) or "__ALIGN_" in ua:
+                  sys.exit(f"[FAIL] {pid}.userAgent 無效、過長或含控制字元")
+
+              extra = p.get("extraClientFields", {})
+              if not isinstance(extra, dict):
+                  sys.exit(f"[FAIL] {pid}.extraClientFields 必須為物件")
+              for ek, ev in extra.items():
+                  if isinstance(ev, str) and has_control_chars(ev):
+                      sys.exit(f"[FAIL] {pid}.extraClientFields.{ek} 含控制字元")
+
+              if cname == "ANDROID_VR" and p["enabled"] and p["allowInAutoRotation"]:
+                  print(f"::warning::{pid} 仍將 ANDROID_VR 放在自動輪換中（易遇 60 秒 403）")
+
+              if p["enabled"] and p["allowInAutoRotation"]:
+                  auto_enabled_count += 1
+
+          fb = data.get("fallbackPolicy")
+          if not isinstance(fb, dict):
+              sys.exit("[FAIL] fallbackPolicy 必須為物件")
+          if not isinstance(fb.get("enableYtDlpTier2"), bool):
+              sys.exit("[FAIL] fallbackPolicy.enableYtDlpTier2 必須為 bool")
+          t1_single = fb.get("tier1ClientTimeoutMs")
+          t1_total = fb.get("tier1TotalTimeoutMs")
+          if not is_strict_int(t1_single) or not (1500 <= t1_single <= 8000):
+              sys.exit("[FAIL] tier1ClientTimeoutMs 必須介於 1500 ~ 8000")
+          if not is_strict_int(t1_total) or not (2000 <= t1_total <= 12000):
+              sys.exit("[FAIL] tier1TotalTimeoutMs 必須介於 2000 ~ 12000")
+
+          if auto_enabled_count == 0 and not fb["enableYtDlpTier2"]:
+              sys.exit("[FAIL] 最小可用集合失敗：至少需 1 個啟用的自動輪換 profile 或啟用 Tier 2 yt-dlp")
+
+          # 檢查 configVersion 單調遞增（防止 CDN/人為回退）
+          event_name = os.environ.get("EVENT_NAME", "")
+          prev_ref = None
+          if event_name == "pull_request" and os.environ.get("BASE_REF"):
+              prev_ref = f"origin/{os.environ['BASE_REF']}:config/clients.json"
+          elif event_name == "push":
+              before = os.environ.get("BEFORE_SHA", "")
+              if before and set(before) != {"0"}:
+                  prev_ref = f"{before}:config/clients.json"
+
+          if prev_ref:
+              res = subprocess.run(
+                  ["git", "show", prev_ref],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if res.returncode == 0:
+                  old_data = json.loads(res.stdout)
+                  old_ver = old_data.get("configVersion", 0)
+                  if cfg_ver <= old_ver:
+                      sys.exit(
+                          f"[FAIL] configVersion 未遞增：目前={cfg_ver}，前一版={old_ver}"
+                      )
+
+          print(f"[OK] clients.json 通過所有規則檢核（configVersion={cfg_ver}, autoProfiles={auto_enabled_count}）")
+          PY
+
+      - name: Verify Ed25519 signature
+        run: |
+          if [ ! -f config/clients.pub.pem ] || [ ! -f config/clients.json.sig ]; then
+            echo "[FAIL] 缺少 config/clients.pub.pem 或 config/clients.json.sig（請先離線執行 scripts/sign_clients.py sign）"
+            exit 1
+          fi
+          python scripts/sign_clients.py verify \
+            --public-key config/clients.pub.pem \
+            --file config/clients.json \
+            --sig config/clients.json.sig
